@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react'
 import { supabase } from '@/lib/supabase'
 import { sync_projected_purchases } from '@/lib/recurring-utils'
+import { plan_split_changes } from '@/lib/split-utils'
 import { Filter, Plus, Upload, X } from 'lucide-react'
 import { format, startOfMonth, endOfMonth } from 'date-fns'
 import Link from 'next/link'
@@ -286,40 +287,46 @@ export default function TransactionsPage() {
     try {
       // Extract split_payments from updated_purchase if they exist
       const { split_payments, ...purchase_update } = updated_purchase
-      
+      const purchase_id = selected_purchase!.id
+
+      // Check the splits before saving anything, so a bad amount can't leave a half-saved edit
+      const split_changes = Array.isArray(split_payments)
+        ? plan_split_changes((selected_purchase!.split_payments || []).map(sp => sp.id), split_payments)
+        : null
+
       const { error } = await supabase
         .from('purchases')
         .update(purchase_update)
-        .eq('id', selected_purchase!.id)
+        .eq('id', purchase_id)
 
       if (error) throw error
 
-      // If split payments were provided, update them
-      if (split_payments && Array.isArray(split_payments)) {
-        // Delete existing split payments for this purchase
-        await supabase
-          .from('split_payments')
-          .delete()
-          .eq('purchase_id', selected_purchase!.id)
+      // Update existing splits in place so their paid-back status is kept
+      if (split_changes) {
+        for (const { id, ...values } of split_changes.update) {
+          const { error: update_error } = await supabase
+            .from('split_payments')
+            .update(values)
+            .eq('id', id)
+          if (update_error) throw update_error
+        }
 
-        // Insert new split payments
-        const { data: { user } } = await supabase.auth.getUser()
-        if (user) {
-          const splits_to_insert = split_payments
-            .filter((sp: any) => sp.name.trim() !== '')
-            .map((sp: any) => ({
-              purchase_id: selected_purchase!.id,
-              user_id: user.id,
-              person_name: sp.name.trim(),
-              amount_owed: parseFloat(sp.amount),
-              is_paid_back: false
-            }))
+        if (split_changes.insert.length > 0) {
+          const { data: { user } } = await supabase.auth.getUser()
+          if (!user) throw new Error('You are signed out. Sign in and try again.')
 
-          if (splits_to_insert.length > 0) {
-            await supabase
-              .from('split_payments')
-              .insert(splits_to_insert)
-          }
+          const { error: insert_error } = await supabase
+            .from('split_payments')
+            .insert(split_changes.insert.map(sp => ({ ...sp, purchase_id, user_id: user.id, is_paid_back: false })))
+          if (insert_error) throw insert_error
+        }
+
+        if (split_changes.remove.length > 0) {
+          const { error: remove_error } = await supabase
+            .from('split_payments')
+            .delete()
+            .in('id', split_changes.remove)
+          if (remove_error) throw remove_error
         }
       }
 
@@ -329,7 +336,7 @@ export default function TransactionsPage() {
       alert('Transaction updated successfully!')
     } catch (err) {
       console.error('Error updating purchase:', err)
-      alert('Failed to update transaction')
+      alert('Failed to update transaction: ' + (err as any).message)
     }
   }
 

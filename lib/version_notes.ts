@@ -9,6 +9,21 @@ export type VersionNote = {
 
 export const VERSION_NOTES: VersionNote[] = [
   {
+    version: '5.7.2',
+    date: '2026-12-23',
+    title: 'Split & Recurring Fixes',
+    features: [],
+    bugFixes: [
+      'Editing a split transaction no longer marks everyone as unpaid',
+      'Upcoming purchases you add yourself no longer disappear when a month loads',
+      'Recurring expenses now respect their start and end dates',
+      'Weekly expenses now appear every week, and bills due on the 29th-31st now appear in shorter months',
+      'Renaming or moving a recurring charge within its month no longer creates a duplicate',
+      'Deleting a recurring expense now warns that past charges may be deleted too',
+    ],
+    breaking: [],
+  },
+  {
     version: '5.7.1',
     date: '2026-09-24',
     title: 'Sheets: Column Widths & Fill Colors',

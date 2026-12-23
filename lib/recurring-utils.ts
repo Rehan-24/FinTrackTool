@@ -1,111 +1,56 @@
 import { supabase } from './supabase'
-import { startOfMonth, endOfMonth, addDays, addWeeks, addMonths, addYears, isBefore, isAfter } from 'date-fns'
-
-// Format a Date as a local yyyy-MM-dd string. Date.toISOString() converts to UTC first,
-// which shifts the calendar date by one day for any user not in a UTC+0 timezone.
-function format_local_date(d: Date): string {
-  const y = d.getFullYear()
-  const m = String(d.getMonth() + 1).padStart(2, '0')
-  const day = String(d.getDate()).padStart(2, '0')
-  return `${y}-${m}-${day}`
-}
-
-// Parse a yyyy-MM-dd string as a local date. new Date('2026-01-02') is parsed as UTC
-// midnight, which rolls back one day in any negative-UTC-offset timezone.
-function parse_local_date(date_str: string): Date {
-  const [y, m, d] = date_str.split('-').map(Number)
-  return new Date(y, m - 1, d)
-}
+import { startOfMonth, endOfMonth } from 'date-fns'
+import { format_local_date, missing_occurrences, parse_local_date, recurring_occurrences } from './recurring-schedule'
 
 export async function generate_projected_purchases(user_id: string, start_date: Date, end_date: Date) {
   // Get all active recurring expenses
-  const { data: recurring_expenses } = await supabase
+  const { data: recurring_expenses, error: recurring_error } = await supabase
     .from('recurring_expenses')
     .select('*')
     .eq('user_id', user_id)
     .eq('is_active', true)
 
-  if (!recurring_expenses) return
-
   // Occurrences the user has explicitly deleted before — never regenerate these.
-  const { data: deleted_occurrences } = await supabase
+  const { data: deleted_occurrences, error: deleted_error } = await supabase
     .from('deleted_recurring_occurrences')
     .select('recurring_expense_id, occurrence_date')
     .eq('user_id', user_id)
+
+  const { data: existing, error: existing_error } = await supabase
+    .from('purchases')
+    .select('date, description, category_id, recurring_expense_id')
+    .eq('user_id', user_id)
+    .gte('date', format_local_date(start_date))
+    .lte('date', format_local_date(end_date))
+
+  // Without all three we can't tell what already exists, so don't risk creating duplicates
+  const error = recurring_error || deleted_error || existing_error
+  if (error) {
+    console.error('[Sync] Error loading recurring purchases:', error)
+    return []
+  }
 
   const deleted_set = new Set(
     (deleted_occurrences || []).map(d => `${d.recurring_expense_id}_${d.occurrence_date}`)
   )
 
-  const projected_purchases = []
+  return (recurring_expenses || []).flatMap(expense => {
+    const dates = recurring_occurrences(expense, start_date, end_date)
+      .filter(date => !deleted_set.has(`${expense.id}_${date}`))
 
-  for (const expense of recurring_expenses) {
-    let current_date = new Date(start_date)
-
-    while (isBefore(current_date, end_date) || current_date.getTime() === end_date.getTime()) {
-      let next_date: Date | null = null
-
-      if (expense.frequency === 'monthly' && expense.day_of_month) {
-        const month_date = new Date(current_date.getFullYear(), current_date.getMonth(), expense.day_of_month)
-        if (isBefore(start_date, month_date) || start_date.getTime() === month_date.getTime()) {
-          next_date = month_date
-        }
-        current_date = addMonths(current_date, 1)
-      } else if (expense.frequency === 'weekly' && expense.day_of_week !== null) {
-        const current_day = current_date.getDay()
-        const days_until = (expense.day_of_week - current_day + 7) % 7
-        next_date = addDays(current_date, days_until === 0 ? 7 : days_until)
-        current_date = addWeeks(next_date, 1)
-      } else if (expense.frequency === 'yearly' && expense.day_of_month) {
-        // Use month_of_year if available, otherwise default to January (month 0)
-        const month = expense.month_of_year ? expense.month_of_year - 1 : 0
-        const year_date = new Date(current_date.getFullYear(), month, expense.day_of_month)
-        if (isBefore(start_date, year_date) || start_date.getTime() === year_date.getTime()) {
-          next_date = year_date
-        }
-        current_date = addYears(current_date, 1)
-      } else {
-        break
-      }
-
-      if (next_date && !isAfter(next_date, end_date)) {
-        const next_date_str = format_local_date(next_date)
-
-        // Skip occurrences the user has already deleted for this recurring expense
-        if (deleted_set.has(`${expense.id}_${next_date_str}`)) {
-          continue
-        }
-
-        // Check if purchase already exists for this date (projected or actual)
-        const { data: existing } = await supabase
-          .from('purchases')
-          .select('id')
-          .eq('user_id', user_id)
-          .eq('category_id', expense.category_id)
-          .eq('date', next_date_str)
-          .eq('description', expense.name)
-
-        // Don't create if ANY purchase exists for this date + description
-        if (!existing || existing.length === 0) {
-          projected_purchases.push({
-            user_id,
-            category_id: expense.category_id,
-            total_amount: expense.amount,
-            actual_cost: expense.amount,
-            description: expense.name,
-            date: next_date_str,
-            is_projected: true,
-            recurring_expense_id: expense.id,
-            is_split: false,
-            tags: expense.tags || null,  // Copy tags from recurring expense
-          })
-        }
-      }
-
-    }
-  }
-
-  return projected_purchases
+    return missing_occurrences(expense, dates, existing || []).map(date => ({
+      user_id,
+      category_id: expense.category_id,
+      total_amount: expense.amount,
+      actual_cost: expense.amount,
+      description: expense.name,
+      date,
+      is_projected: true,
+      recurring_expense_id: expense.id,
+      is_split: false,
+      tags: expense.tags || null,  // Copy tags from recurring expense
+    }))
+  })
 }
 
 export async function sync_projected_purchases(user_id: string, month: Date) {
@@ -114,13 +59,15 @@ export async function sync_projected_purchases(user_id: string, month: Date) {
   const today = new Date()
   today.setHours(0, 0, 0, 0)
 
-  // STEP 1: Delete ALL projected purchases for this month (past and future)
-  // This ensures clean slate before we regenerate them
+  // STEP 1: Delete this month's projected purchases that came from recurring expenses,
+  // so they can be regenerated. Upcoming purchases the user added by hand have no
+  // recurring_expense_id and must be left alone.
   await supabase
     .from('purchases')
     .delete()
     .eq('user_id', user_id)
     .eq('is_projected', true)
+    .not('recurring_expense_id', 'is', null)
     .gte('date', format_local_date(start))
     .lte('date', format_local_date(end))
 
