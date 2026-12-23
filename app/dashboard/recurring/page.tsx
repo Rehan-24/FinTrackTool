@@ -219,7 +219,10 @@ export default function RecurringExpensesPage() {
   }
 
   const delete_recurring = async (id: string) => {
-    if (!confirm('Delete this recurring expense?')) return
+    if (!confirm(
+      '⚠️ Warning: Deleting this recurring expense can also permanently delete every past charge it created, including from your history.\n\n' +
+      'To stop future charges and keep your history, cancel and pause it instead.\n\nDelete it anyway?'
+    )) return
 
     try {
       const { error } = await supabase
